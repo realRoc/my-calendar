@@ -513,7 +513,15 @@ MAX_RUNTIME_PER_TICK_SEC = 25 * 60   # 单次 tick 最长跑 25 分钟，防止�
 SEARCH_QUERY = "is:pr author:@me state:open archived:false"
 PENDING_REVIEW_RECOVERY_GRACE_SEC = 10 * 60  # Give GitHub comment listing one fallback tick to settle.
 PENDING_REVIEW_STALE_SEC = MAX_RUNTIME_PER_TICK_SEC + PENDING_REVIEW_RECOVERY_GRACE_SEC
+# Visible first line of a review comment. It names the model that actually
+# reviewed (review_header_line), so every header starts with this prefix.
+REVIEW_HEADER_PREFIX = "> 🤖 由 "
+# Header every comment carried before 2026-12-10, whatever model reviewed.
+# Still stripped from drafts that copy it; no longer published.
 AI_COAUTHOR_BLOCKQUOTE_MARKER = "> 🤖 由 Codex 自动生成"
+# Hidden identity marker: how the watcher, /pr and pr_session_review recognise
+# their own comments (old and new). Keep it byte-identical, or every existing
+# review becomes invisible to the dedup lookup and gets reviewed again.
 AI_COAUTHOR_METADATA_MARKER = "<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->"
 HEAD_SHA_METADATA_PREFIX = "<!-- pr-watcher-head-sha:"
 REVIEW_MODEL_METADATA_PREFIX = "<!-- pr-review-model:"
@@ -2030,9 +2038,21 @@ PROVIDER_LABELS = {
 AUTHOR_LABELS = {"claude": "Claude Code", "codex": "Codex", "unknown": "未识别"}
 
 
+def _parse_model_marker(model_marker: str | None) -> re.Match | None:
+    return re.match(r"<!-- pr-review-model:\s*(\S+);\s*provider:\s*(\S+)\s*-->", model_marker or "")
+
+
+def review_header_line(model_marker: str | None) -> str:
+    """Visible first line naming the model that reviewed this commit."""
+    m = _parse_model_marker(model_marker)
+    if not m:
+        return f"{REVIEW_HEADER_PREFIX}pr_watcher 自动评审"
+    return f"{REVIEW_HEADER_PREFIX}`{m.group(1)}` 自动评审"
+
+
 def reviewer_note(model_marker: str | None, author_agent: str | None) -> str | None:
     """Visible 「评审模型」 line built from the hidden model marker."""
-    m = re.match(r"<!-- pr-review-model:\s*(\S+);\s*provider:\s*(\S+)\s*-->", model_marker or "")
+    m = _parse_model_marker(model_marker)
     if not m:
         return None
     provider = PROVIDER_LABELS.get(m.group(2), m.group(2))
@@ -2050,7 +2070,7 @@ def render_review_comment(head_sha: str, body: str, *, model_marker: str | None 
     a valid review of that commit) but says which commit it covers.
     """
     lines = [
-        AI_COAUTHOR_BLOCKQUOTE_MARKER,
+        review_header_line(model_marker),
         AI_COAUTHOR_METADATA_MARKER,
         head_sha_metadata_marker(head_sha),
     ]
@@ -2083,7 +2103,7 @@ def normalize_review_body(text: str | None, head_sha: str) -> tuple[str, str] | 
     kept: list[str] = []
     for line in s.splitlines():
         stripped = line.strip()
-        if stripped == AI_COAUTHOR_BLOCKQUOTE_MARKER or stripped.startswith(AI_COAUTHOR_BLOCKQUOTE_MARKER):
+        if stripped.startswith(REVIEW_HEADER_PREFIX):  # old or new header copied into the draft
             continue
         if stripped.startswith(("<!-- ai-coauthor:", HEAD_SHA_METADATA_PREFIX, REVIEW_MODEL_METADATA_PREFIX)):
             continue

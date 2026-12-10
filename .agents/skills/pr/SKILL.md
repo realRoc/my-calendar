@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Create or update a lightweight GitHub PR and get exactly one cross-model code review from the my-calendar watcher — Claude-written PRs are reviewed by Codex CLI (gpt-6.2-astra), Codex-written PRs by Claude Code (claude-opus-5-5), Codex on the Teamorouter API, Claude on its subscription first with the API as fallback. In handoff mode the session that wrote the PR waits for each review and fixes it itself until the review passes. Use for /pr, create/open/update PR, quick PR handoff, rerun code review, or my-calendar review requests.
+description: Create or update a lightweight GitHub PR and get exactly one code review from the my-calendar watcher — the reviewer comes from `review_routing` in ~/.config/my-calendar/config.json, which today sends every PR (Claude-written, Codex-written or unknown) to Claude Code claude-opus-5-5, on its subscription first with the Teamorouter API as fallback. In handoff mode the session that wrote the PR waits for each review and fixes it itself until the review passes. Use for /pr, create/open/update PR, quick PR handoff, rerun code review, or my-calendar review requests.
 ---
 
 # PR
@@ -11,20 +11,22 @@ The watcher only reviews. It never starts a fix session of its own: the session 
 
 Do not run `/ship`: no version bump, changelog, release promotion, or review army.
 
-## Who reviews (cross-model)
+## Who reviews
 
-The watcher is the **only** publisher. It decides who wrote the PR and sends it to the other family:
+The watcher is the **only** publisher. It decides who wrote the PR, then picks the reviewer from `review_routing.reviewer_for_author` in `~/.config/my-calendar/config.json`.
 
-| PR written by | How it is detected | Reviewer |
-| --- | --- | --- |
-| Claude Code | branch `claude/…`, or `Co-Authored-By: Claude` / `Generated with [Claude Code]` | Codex CLI, model `review_routing.reviewers.codex.model` (default `gpt-6.2-astra`) |
-| Codex | branch `codex/…`, or `Co-authored-by: Codex` | Claude Code, model `review_routing.reviewers.claude.model` (default `claude-opus-5-5`) |
-| unknown | neither | `review_routing.reviewer_for_author.unknown` (default Claude) |
+**Today (since 2026-11-24) every PR is reviewed by Claude Code `claude-opus-5-5`**: the config maps `claude`, `codex` and `unknown` all to `claude`. Codex (astra) took 7–10 minutes a round and kept finding new edge cases, so it no longer reviews.
+
+| PR written by | How it is detected | Reviewer today (config) | Code default if the config has no routing |
+| --- | --- | --- | --- |
+| Claude Code | branch `claude/…`, or `Co-Authored-By: Claude` / `Generated with [Claude Code]` | Claude Code, `review_routing.reviewers.claude.model` (`claude-opus-5-5`) | Codex CLI, `review_routing.reviewers.codex.model` (`gpt-6.2-astra`) |
+| Codex | branch `codex/…`, or `Co-authored-by: Codex` | Claude Code (`claude-opus-5-5`) | Claude Code (`claude-opus-5-5`) |
+| unknown | neither | Claude Code (`claude-opus-5-5`) | Claude Code |
 
 - The Codex reviewer runs on the API (Teamorouter: the token in `~/.claude/settings.json`, or `api_key_env` / `api_key_file`), because the ChatGPT subscription backend stalls too often. The Claude reviewer runs on its claude.ai subscription first and retries on the API only if that run fails.
 - Model ids and auth order live in `~/.config/my-calendar/config.json` under `review_routing`; a model upgrade is a config edit.
-- If the cross-family reviewer fails on both subscription and API, the SHA is retried later; it is not handed to the family that wrote it (`same_family_fallback: false`).
-- The comment starts with a `**评审模型**` line naming the model, the account it ran on, and the code author.
+- If the routed reviewer fails on all of its configured auth, the SHA is retried later; with cross-family routing it is not handed to the family that wrote it (`same_family_fallback: false`).
+- The comment's first line, ``> 🤖 由 `<model>` 自动评审``, names the model that reviewed; the `**评审模型**` line under it adds the account it ran on and the code author. (Comments before 2026-12-10 all started with `> 🤖 由 Codex 自动生成`, even when Opus reviewed.)
 
 Do **not** run `review_with_opus.sh` + `review_and_post.sh` yourself for a PR the watcher handles: that is a second reviewer racing the watcher for the same SHA, and one of them is refused.
 

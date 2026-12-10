@@ -4073,7 +4073,11 @@ class AICoAuthorMarkerContractTests(unittest.TestCase):
     # Canonical marker strings. If these need to change, update BOTH the
     # prompt file and this test — and update the downstream scanner (#17)
     # to recognize the old form too if you want historical data parseable.
-    PR_BLOCKQUOTE_MARKER = "> 🤖 由 Codex 自动生成"
+    # Visible header since 2026-12-10: names the reviewing model. Comments
+    # before that all said "> 🤖 由 Codex 自动生成"; the hidden HTML marker
+    # below is the stable identity key and must never change.
+    PR_BLOCKQUOTE_MARKER = "> 🤖 由 `claude-opus-5-5` 自动评审"
+    LEGACY_BLOCKQUOTE_MARKER = "> 🤖 由 Codex 自动生成"
     PR_HTML_METADATA_MARKER = "<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->"
     PR_HEAD_SHA_METADATA_MARKER = "<!-- pr-watcher-head-sha: {head_sha} -->"
     FIX_COAUTHOR_TRAILER = "Co-Authored-By: Claude <noreply@anthropic.com>"
@@ -4084,10 +4088,24 @@ class AICoAuthorMarkerContractTests(unittest.TestCase):
     def test_published_comment_starts_with_blockquote_marker(self):
         # The watcher (not the model) publishes, so the contract now lives in
         # render_review_comment rather than in the prompt text.
+        marker = "<!-- pr-review-model: claude-opus-5-5; provider: teamorouter-api -->"
         self.assertTrue(
-            self._rendered().startswith(self.PR_BLOCKQUOTE_MARKER + "\n"),
-            "published review lost the canonical AI-coauthor blockquote marker",
+            self._rendered(model_marker=marker).startswith(self.PR_BLOCKQUOTE_MARKER + "\n"),
+            "published review must open with a header naming the reviewing model",
         )
+
+    def test_header_without_model_marker_names_no_model(self):
+        first = self._rendered().splitlines()[0]
+        self.assertEqual(first, "> 🤖 由 pr_watcher 自动评审")
+        self.assertNotIn("Codex", first)
+
+    def test_draft_copying_old_or_new_header_is_stripped(self):
+        sha = "abc123"
+        for header in (self.LEGACY_BLOCKQUOTE_MARKER, self.PR_BLOCKQUOTE_MARKER):
+            draft = f"{header}\n\n没有阻塞问题。\n\n结论：✅ 可以合并"
+            body, verdict = pr_watcher.normalize_review_body(draft, sha)
+            self.assertNotIn("🤖", body)
+            self.assertEqual(verdict, "✅")
 
     def test_published_comment_carries_html_and_head_sha_metadata(self):
         lines = self._rendered("abc123").splitlines()
@@ -4096,7 +4114,7 @@ class AICoAuthorMarkerContractTests(unittest.TestCase):
 
     def test_runtime_recovery_marker_matches_prompt_contract(self):
         self.assertEqual(pr_watcher.AI_COAUTHOR_METADATA_MARKER, self.PR_HTML_METADATA_MARKER)
-        self.assertEqual(pr_watcher.AI_COAUTHOR_BLOCKQUOTE_MARKER, self.PR_BLOCKQUOTE_MARKER)
+        self.assertEqual(pr_watcher.AI_COAUTHOR_BLOCKQUOTE_MARKER, self.LEGACY_BLOCKQUOTE_MARKER)
         self.assertEqual(
             pr_watcher.head_sha_metadata_marker("abc123"),
             "<!-- pr-watcher-head-sha: abc123 -->",
@@ -5246,7 +5264,8 @@ class ReviewFallbackAndReleaseTests(unittest.TestCase):
                 h.posted[0]["model_marker"],
                 "<!-- pr-review-model: gpt-6.2-astra; provider: chatgpt-subscription -->",
             )
-            self.assertTrue(h.posted[0]["body"].startswith(pr_watcher.AI_COAUTHOR_BLOCKQUOTE_MARKER))
+            # The visible header names the model that actually reviewed.
+            self.assertTrue(h.posted[0]["body"].startswith("> 🤖 由 `gpt-6.2-astra` 自动评审\n"))
             self.assertEqual(state["prs"][pr.url]["last_commented_sha"], pr.head_sha)
             self.assertIn("codex ran", ret)
 
@@ -5327,7 +5346,7 @@ class PublishReviewCommentTests(unittest.TestCase):
         self.assertEqual(gh_calls[0][:3], ["gh", "pr", "comment"])
         self.assertFalse(any("DELETE" in " ".join(c) or "PATCH" in " ".join(c) for c in calls))
         body = next(c[1] for c in calls if c[0] == "BODY")
-        self.assertTrue(body.startswith(pr_watcher.AI_COAUTHOR_BLOCKQUOTE_MARKER))
+        self.assertTrue(body.startswith(pr_watcher.REVIEW_HEADER_PREFIX))
         self.assertIn(pr_watcher.head_sha_metadata_marker(_pr.head_sha), body)
         self.assertEqual(leftovers, [], "temporary body file must be removed")
 

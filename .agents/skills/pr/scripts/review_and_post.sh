@@ -201,6 +201,9 @@ find_existing_comment() {
             '
 }
 
+# The model this script's reviewer (review_with_opus.sh) runs by default; a
+# fresh review replaces it with the REVIEW_MODEL it reports.
+review_model="${PR_REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"
 if [[ "$EXTERNAL_REVIEW_FILE" -eq 1 ]]; then
     review_head_sha="$REVIEW_HEAD_SHA_ARG"
 else
@@ -208,6 +211,10 @@ else
     review_status="$(bash "$SCRIPT_DIR/review_with_opus.sh" --pr-url "$PR_URL" --output "$REVIEW_FILE")"
     printf '%s\n' "$review_status"
     review_head_sha="$(awk -F= '$1 == "REVIEW_HEAD_SHA" { print $2 }' <<<"$review_status" | tail -1)"
+    reported_model="$(awk -F= '$1 == "REVIEW_MODEL" { print $2 }' <<<"$review_status" | tail -1)"
+    if [[ -n "$reported_model" ]]; then
+        review_model="$reported_model"
+    fi
 fi
 conclusion_count="$(rg -c '^结论：(✅ 可以合并|❌ 暂不可合并)$' "$REVIEW_FILE" || true)"
 last_nonempty="$(awk 'NF { line=$0 } END { print line }' "$REVIEW_FILE")"
@@ -247,10 +254,13 @@ else
 
     COMMENT_FILE="$(mktemp "${TMPDIR:-/tmp}/pr-comment.XXXXXX")"
     {
-        printf '%s\n' '> 🤖 由 Codex 自动生成'
+        # Visible header names the model that reviewed (same line pr_watcher
+        # publishes). The ai-coauthor comment is the identity marker that
+        # find_existing_comment and the watcher match on: keep it unchanged.
+        printf '> 🤖 由 `%s` 自动评审\n' "$review_model"
         printf '%s\n' '<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->'
         printf '<!-- pr-watcher-head-sha: %s -->\n' "$head_sha"
-        printf '%s\n' '<!-- pr-review-model: claude-opus-5-5; provider: teamorouter -->'
+        printf '<!-- pr-review-model: %s; provider: teamorouter -->\n' "$review_model"
         printf '\n'
         # Visible label so a review of a superseded commit never reads as the
         # verdict on the PR's current head. Same line pr_watcher publishes.
