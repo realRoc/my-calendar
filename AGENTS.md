@@ -543,7 +543,7 @@ git -C <repo-path> config core.hooksPath .git/hooks
 
 | 产物 | 标记位置 | 规范文本 |
 |---|---|---|
-| pr_watcher / `/pr` 发的 PR review 评论（codex 或 Opus 起草） | 评论 body **开头** | <pre>> 🤖 由 Codex 自动生成<br>&lt;!-- ai-coauthor: codex; agent: pr_watcher; mode: automated --&gt;<br>&lt;!-- pr-watcher-head-sha: &lt;head_sha&gt; --&gt;</pre>（Opus 起草的再加一行 `pr-review-model` 注释；随后是可见的 `**评审 commit**：\`<sha8>\`` 行） |
+| pr_watcher / `/pr` 发的 PR review 评论（codex 或 Opus 起草） | 评论 body **开头** | <pre>> 🤖 由 `&lt;评审模型&gt;` 自动评审<br>&lt;!-- ai-coauthor: codex; agent: pr_watcher; mode: automated --&gt;<br>&lt;!-- pr-watcher-head-sha: &lt;head_sha&gt; --&gt;</pre>（Opus 起草的再加一行 `pr-review-model` 注释；随后是可见的 `**评审 commit**：\`<sha8>\`` 行） |
 | claude 通过 MyCalFix 起的修复 commit | commit message body | `Co-Authored-By: Claude <noreply@anthropic.com>`（Claude Code 默认自动加，fix_prompt.md 强制保留） |
 | 手敲的、纯人类 PR / 评论 | 无标记 | — |
 

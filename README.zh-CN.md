@@ -42,7 +42,7 @@
 
 | 产物 | 标记 |
 |---|---|
-| codex PR review 评论 | 第一行：`> 🤖 由 Codex 自动生成` blockquote + `<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->` HTML 注释 |
+| PR review 评论 | 第一行：``> 🤖 由 `<评审模型>` 自动评审`` blockquote（2026-12-10 前固定写 `> 🤖 由 Codex 自动生成`）+ `<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->` HTML 注释 |
 | `claude` 修复 commit（经 MyCalFix） | commit body 里的 `Co-Authored-By: Claude <noreply@anthropic.com>` trailer |
 | 手敲的人类 PR / 评论 | 无标记 |
 

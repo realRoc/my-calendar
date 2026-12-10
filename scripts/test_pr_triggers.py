@@ -1419,7 +1419,11 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
 
     def test_skill_documents_the_opus_marker_it_actually_posts(self):
         post = (self.SKILL / "scripts" / "review_and_post.sh").read_text(encoding="utf-8")
-        self.assertIn("<!-- pr-review-model: claude-opus-5-5; provider: teamorouter -->", post)
+        self.assertIn('review_model="${PR_REVIEW_CLAUDE_MODEL:-claude-opus-5-5}"', post)
+        self.assertIn("<!-- pr-review-model: %s; provider: teamorouter -->", post)
+        # The visible header names the same model, not a hard-coded "Codex".
+        self.assertIn("> 🤖 由 `%s` 自动评审", post)
+        self.assertNotIn("由 Codex 自动生成", post)
 
     def test_reviewer_model_matches_the_documented_model(self):
         reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")

@@ -43,7 +43,7 @@ Every artifact that is "AI-generated, no human in the loop" carries a machine-de
 
 | Artifact | Marker |
 |---|---|
-| codex PR review comment | comment header: a `> 🤖 由 Codex 自动生成` blockquote + `<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->` HTML comment + hidden `<!-- pr-watcher-head-sha: ... -->` commit marker |
+| PR review comment | comment header: a ``> 🤖 由 `<reviewer model>` 自动评审`` blockquote (before 2026-12-10 always `> 🤖 由 Codex 自动生成`) + `<!-- ai-coauthor: codex; agent: pr_watcher; mode: automated -->` HTML comment + hidden `<!-- pr-watcher-head-sha: ... -->` commit marker |
 | `claude` fix commit (via MyCalFix) | `Co-Authored-By: Claude <noreply@anthropic.com>` trailer in the commit body |
 | hand-typed human PR / comment | none |
 
