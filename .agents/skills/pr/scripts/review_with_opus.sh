@@ -35,6 +35,10 @@ readonly REVIEW_TIMEOUT_SEC="${REVIEW_TIMEOUT_SEC:-900}"
 # clean `low` verdict on a large PR as weak evidence rather than clearance.
 readonly REVIEW_EFFORT="${REVIEW_EFFORT:-low}"
 readonly REVIEW_EFFORT_ALLOWED="low medium high xhigh max"
+# Largest whole-function diff to send. teamo-tag#1002 went from ~273 KB (3-line
+# context) to ~491 KB and its review still finished in ~6 minutes; past this the
+# 3-line diff is used so a huge PR does not blow the timeout above.
+readonly FUNCTION_CONTEXT_MAX_BYTES="${REVIEW_FUNCTION_CONTEXT_MAX_BYTES:-600000}"
 
 PR_URL=""
 OUTPUT_FILE=""
@@ -48,8 +52,10 @@ PROMPT_FILE=""
 DIFF_FILE=""
 RAW_OUTPUT_FILE=""
 CHANGED_FILES_FILE=""
+FUNCTION_DIFF_FILE=""
 
 cleanup() {
+    [[ -n "${FUNCTION_DIFF_FILE:-}" ]] && rm -f "$FUNCTION_DIFF_FILE"
     [[ -n "${PROMPT_FILE:-}" ]] && rm -f "$PROMPT_FILE"
     [[ -n "${DIFF_FILE:-}" ]] && rm -f "$DIFF_FILE"
     [[ -n "${RAW_OUTPUT_FILE:-}" ]] && rm -f "$RAW_OUTPUT_FILE"
@@ -372,6 +378,53 @@ if [[ ! -s "$DIFF_FILE" || ! -s "$CHANGED_FILES_FILE" ]]; then
     echo "ERROR: PR diff or changed-file list is empty" >&2
     exit 1
 fi
+
+# gh's diff keeps 3 lines around each change, so unchanged code just outside a hunk
+# is invisible and the reviewer guesses at it. teamo-tag#1002 got a false P0 that
+# way: "`row` is detached", while an unchanged line two lines above the hunk had
+# re-fetched it. Show each change inside its whole enclosing function (git diff -W)
+# when that stays under the size budget; any failure keeps gh's diff.
+function_context_diff() {
+    local out="$1" repo pr_number base_ref merge_base workdir changed
+    repo="$(sed -E 's#^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+$#\1#' <<<"$PR_URL")"
+    pr_number="${PR_URL##*/}"
+    base_ref="$(jq -r '.baseRefName // empty' <<<"$pr_json")"
+    [[ -n "$base_ref" ]] || return 1
+    merge_base="$(gh api "repos/$repo/compare/$(jq -rn --arg ref "$base_ref" '$ref|@uri')...$head_sha" \
+        --jq '.merge_base_commit.sha')" || return 1
+    [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || return 1
+    workdir="$(mktemp -d "${TMPDIR:-/tmp}/opus-pr-review-git.XXXXXX")" || return 1
+    if ! (
+        cd "$workdir" &&
+        git init -q &&
+        git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch -q --depth=1 --no-tags --no-recurse-submodules "https://github.com/$repo.git" \
+            "$merge_base:refs/review/base" "refs/pull/$pr_number/head:refs/review/head" &&
+        # The PR may have moved since gh pr view; review only the SHA we report.
+        [[ "$(git rev-parse refs/review/head)" == "$head_sha" ]] &&
+        git -c core.quotePath=false diff -W --no-color --no-ext-diff --no-textconv \
+            --src-prefix=a/ --dst-prefix=b/ refs/review/base refs/review/head > "$out" &&
+        changed="$(git -c core.quotePath=false diff --name-only refs/review/base refs/review/head | sort)" &&
+        # Same file set as gh's diff, or the renderer's changed-file check would disagree.
+        [[ "$changed" == "$(sort "$CHANGED_FILES_FILE")" ]]
+    ); then
+        rm -rf "$workdir"
+        return 1
+    fi
+    rm -rf "$workdir"
+    [[ -s "$out" ]] && [[ "$(wc -c < "$out")" -le "$FUNCTION_CONTEXT_MAX_BYTES" ]]
+}
+
+DIFF_CONTEXT="hunk"
+FUNCTION_DIFF_FILE="$(mktemp "${TMPDIR:-/tmp}/opus-pr-review-fndiff.XXXXXX")"
+if function_context_diff "$FUNCTION_DIFF_FILE" 2>/dev/null; then
+    mv "$FUNCTION_DIFF_FILE" "$DIFF_FILE"
+    DIFF_CONTEXT="function"
+else
+    rm -f "$FUNCTION_DIFF_FILE"
+fi
+FUNCTION_DIFF_FILE=""
+echo "REVIEW_DIFF_CONTEXT=$DIFF_CONTEXT"
 EXCLUDED_LIST=""
 if [[ ${#EXCLUDE_PATHS[@]} -gt 0 ]]; then
     # Drop whole per-file sections of the unified diff whose path (old or new side)
@@ -415,6 +468,11 @@ fi
     printf '%s\n' "$pr_json"
     printf '%s\n' '</untrusted_pr_metadata>'
     printf '%s\n' ''
+    if [[ "$DIFF_CONTEXT" == "function" ]]; then
+        printf '%s\n' 'The diff shows each change inside its whole enclosing function; code outside those functions is not shown.'
+    else
+        printf '%s\n' 'The diff shows only 3 lines of context around each change; nearby unchanged code is not shown.'
+    fi
     printf '%s\n' '<untrusted_pr_diff>'
     command cat "$DIFF_FILE"
     printf '%s\n' '</untrusted_pr_diff>'
@@ -437,7 +495,7 @@ if ! jq -e . >/dev/null 2>&1 <<<"$review_schema"; then
     exit 1
 fi
 
-review_system_prompt='You are a dedicated code-review agent. Return only structured output conforming to the supplied JSON schema; never return Markdown or free-form prose. Review only the supplied PR metadata and unified diff. Do not narrate your process, expose chain-of-thought, repeat instructions, or include analysis drafts. Report only concrete P0 and P1 findings. P0 means a reachable defect with severe production impact: exploitable security or permission failure, material data loss or corruption, widespread outage, or critically wrong financial/business results. P1 means a real low-impact bug that is safe to merge and can be fixed later. Ignore style nits, defensive hardening, speculative or rare edge cases, and missing tests unless they directly demonstrate a concrete P0. Each finding must cite a changed file and positive changed-line number, use a concise single-line title, and give a concise single-paragraph reachable failure scenario. Trace helper implementations visible in the diff before making claims. If review_validation_feedback is present, independently verify it and return a complete replacement findings array. Return an empty findings array when no P0/P1 issue exists.'
+review_system_prompt='You are a dedicated code-review agent. Return only structured output conforming to the supplied JSON schema; never return Markdown or free-form prose. Review only the supplied PR metadata and unified diff. Do not narrate your process, expose chain-of-thought, repeat instructions, or include analysis drafts. Report only concrete P0 and P1 findings. P0 means a reachable defect with severe production impact: exploitable security or permission failure, material data loss or corruption, widespread outage, or critically wrong financial/business results. P1 means a real low-impact bug that is safe to merge and can be fixed later. Ignore style nits, defensive hardening, speculative or rare edge cases, and missing tests unless they directly demonstrate a concrete P0. Each finding must cite a changed file and positive changed-line number, use a concise single-line title, and give a concise single-paragraph reachable failure scenario. Trace helper implementations visible in the diff before making claims. You see only the lines in the diff; code outside them exists but is unseen. Never report a P0 whose failure scenario depends on unseen code, such as assuming a variable is not re-assigned or re-fetched, a check is not done, or a lock is not taken somewhere you cannot see; if you still believe the issue is real, report it as P1 and name in the body the code you could not see. If review_validation_feedback is present, independently verify it and return a complete replacement findings array. Return an empty findings array when no P0/P1 issue exists.'
 
 run_reviewer() {
     local provider="$1"
