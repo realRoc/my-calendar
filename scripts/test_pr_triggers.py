@@ -1400,6 +1400,29 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         # The bound must fit the default level, or every run fails on timeout.
         self.assertIn('REVIEW_TIMEOUT_SEC="${REVIEW_TIMEOUT_SEC:-900}"', reviewer)
 
+    def test_reviewer_sees_whole_functions_and_never_p0s_unseen_code(self):
+        """teamo-tag#1002 got a false P0 from a 3-line-context diff.
+
+        The reviewer claimed `row` was a detached ORM object; the unchanged line
+        that re-fetched it sat two lines above the hunk, outside gh's diff, and
+        the reviewer has no tools to look. Each change is now shown inside its
+        whole function, falling back to gh's diff on any failure or when the
+        whole-function diff is too big, and a P0 may not rest on unseen code.
+        """
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        self.assertIn("diff -W", reviewer)
+        # The diff is for the SHA the review is labelled with, and the same files.
+        self.assertIn('[[ "$(git rev-parse refs/review/head)" == "$head_sha" ]]', reviewer)
+        self.assertIn('[[ "$changed" == "$(sort "$CHANGED_FILES_FILE")" ]]', reviewer)
+        self.assertIn('FUNCTION_CONTEXT_MAX_BYTES="${REVIEW_FUNCTION_CONTEXT_MAX_BYTES:-600000}"', reviewer)
+        self.assertIn('DIFF_CONTEXT="hunk"', reviewer)
+        self.assertIn("REVIEW_DIFF_CONTEXT=", reviewer)
+        # gh's diff is still fetched first, so it is there to fall back on.
+        self.assertIn('gh pr diff "$PR_URL" > "$DIFF_FILE"', reviewer)
+        self.assertIn("Never report a P0 whose failure scenario depends on unseen code", reviewer)
+        # The reviewer stays tool-less: wider context, not repository access.
+        self.assertIn('--tools ""', reviewer)
+
     def test_poster_rechecks_head_after_claim_and_after_publish(self):
         """The head can move while the claim or the comment is in flight.
 
