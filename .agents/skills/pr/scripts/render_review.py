@@ -15,7 +15,6 @@ FORBIDDEN_TEXT = (
     "ai-coauthor:",
     "pr-watcher-head-sha:",
     "pr-review-model:",
-    "结论：",
     "review_validation_feedback",
     "chain-of-thought",
     "system prompt",
@@ -38,9 +37,15 @@ def _require_single_line(value: object, label: str, max_length: int) -> str:
     return text
 
 
+# 只挡冒充评审结论的写法（「结论：✅ 可以合并」「结论：❌ 暂不可合并」），结论那一行只能由本脚本渲染。
+# 不再挡所有「结论：」：被评审的代码本身可能就有这几个字（12-11 teamo-tag#1018 的话题指令「结论：内容」），
+# 评审引用它就整条被判无效，三次重试全挂。
+FORBIDDEN_VERDICT = re.compile(r"结论\s*[:：]\s*[✅❌]|暂不可合并|可以合并")
+
+
 def _contains_forbidden_text(value: str) -> bool:
     lowered = value.lower()
-    return any(token.lower() in lowered for token in FORBIDDEN_TEXT)
+    return any(token.lower() in lowered for token in FORBIDDEN_TEXT) or bool(FORBIDDEN_VERDICT.search(value))
 
 
 def load_changed_files(path: Path) -> set[str]:
