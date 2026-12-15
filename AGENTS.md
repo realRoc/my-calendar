@@ -336,7 +336,7 @@ my-calendar = 多个互相独立的模块（节日 / PR 监控 / health / 未来
 
 ## PR 监控（pr_watcher）
 
-第二条独立功能：自动 review 自己跨 org 提交的 PR。
+第二条独立功能：自动 review 自己跨 org 提交的 PR；`pr_watcher_extra_search_queries` 里配的搜索也会被 launchd 兜底扫到（比如某个仓库里别人提到 main 的 PR），别人的 PR 照样评审、发评论、写日历，但不生成修复入口，由作者自己修。
 
 ### 触发模型（两个即时通道 + 一个保守兜底）
 
@@ -497,6 +497,7 @@ git -C <repo-path> config core.hooksPath .git/hooks
 | key | 默认 | 说明 |
 |---|---|---|
 | `codex_concurrency_cap` | `10` | 全机器同时跑 codex 的最大数量。pr_watcher 用 `locks/codex-slot-{1..N}.lock` 实现 N 个 slot 的信号量；想给小机器/紧预算降并发就把这个数调小（如 `4`）。**调大也不会被拦**，但 codex 同时执行数、CPU/网络和 LLM 调用成本会随之线性上升——自行评估机器和预算能承受。**严格 JSON integer** 校验：`2.5` / `"4"` / `true` / 负数 / 0 都会落回默认 10 + 一行 stderr 警告，不会崩 |
+| `pr_watcher_extra_search_queries` | `[]` | 额外的 GitHub 搜索条件（字符串数组），launchd 兜底每轮除了自己的 PR（`author:@me`）还扫这些，按 PR 链接去重；仍然只审 base 是默认分支的。例：`["is:pr repo:teamo-lab/teamo-tag base:main state:open archived:false -author:@me -author:app/teamo-tag-floatdevops"]`。作者不是 gh 当前登录账号的 PR，日历事件里不放 MyCalFix 链接和 paste-ready 命令。某条搜索失败只记一行日志、跳过，不影响自己的 PR。不是字符串数组会被忽略并 warning |
 | `review_fallback` | `{"enabled": true, "opus_script": "~/.claude/skills/pr/scripts/review_with_opus.sh"}` | codex 没出评审时同轮改用 Opus（Claude 订阅）。脚本不是订阅版（没有 `REVIEW_PROVIDER="claude-subscription"`）会被拒用并记失败 |
 | `codex_exec` | `"inherit"` | PR 自动 review 调 `codex exec` 时默认不传 `-m` / `-c` 模型参数，直接继承 Codex CLI 的 `$CODEX_HOME/config.toml`（也就是手动 `codex exec` 的默认模型/推理/速度配置）。如果 Codex Desktop 当前选择尚未同步到 CLI config，可在这里显式镜像：`{"model":"gpt-5.6-sol","model_reasoning_effort":"medium","service_tier":"priority"}`。除 `model` 会转成 `-m` 外，其他 scalar key 会按 `-c key=value` 透传给 Codex CLI；复杂对象会被忽略并 warning |
 

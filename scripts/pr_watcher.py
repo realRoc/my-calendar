@@ -7,7 +7,11 @@ local) so the effective cadence is:
   - other hours   every 10 minutes (skip if previous run was <5min ago)
 
 Single-pass flow:
-  1. GraphQL: list all open PRs authored by @me across every org.
+  1. GraphQL: list all open PRs authored by @me across every org, plus the PRs
+     matched by `pr_watcher_extra_search_queries` in ~/.config/my-calendar/config.json
+     (e.g. other people's PRs on one repo). PRs authored by someone else get the
+     same review comment and calendar event, but no "fix this PR" entry: the
+     author fixes their own PR.
   2. Filter: keep only PRs whose base == repo default branch.
   3. Compare each PR's head_sha against scripts/pr_state.json.
        - PR not in state and created/head-committed/updated before watcher install → seed head_sha.
@@ -120,6 +124,26 @@ def _read_user_config(config_path: Path = USER_CONFIG_PATH) -> dict:
         print(f"[pr-watcher] warn: {config_path} root is not a JSON object; using defaults", file=sys.stderr)
         return {}
     return cfg
+
+
+def _read_extra_search_queries(config_path: Path = USER_CONFIG_PATH) -> list[str]:
+    """`pr_watcher_extra_search_queries`: extra GitHub search queries whose open
+    PRs the tick also reviews, on top of SEARCH_QUERY (your own PRs). Example:
+    "is:pr repo:owner/name base:main state:open archived:false -author:@me".
+    Anything that is not a list of non-empty strings is dropped with a warning."""
+    raw = _read_user_config(config_path).get("pr_watcher_extra_search_queries")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        print("[pr-watcher] warn: pr_watcher_extra_search_queries is not a list; ignoring", file=sys.stderr)
+        return []
+    out: list[str] = []
+    for q in raw:
+        if isinstance(q, str) and q.strip():
+            out.append(q.strip())
+        else:
+            print(f"[pr-watcher] warn: pr_watcher_extra_search_queries entry {q!r} ignored", file=sys.stderr)
+    return out
 
 
 def _read_codex_cap(config_path: Path = USER_CONFIG_PATH, default: int = DEFAULT_CODEX_CONCURRENCY_CAP) -> int:
@@ -553,6 +577,7 @@ GITHUB_COMMENT_URL_RE = re.compile(r"https://github\.com/[^\s]+#issuecomment-[0-
 
 GRAPHQL_QUERY = """
 query($q: String!) {
+  viewer { login }
   search(query: $q, type: ISSUE, first: 100) {
     issueCount
     nodes {
@@ -573,6 +598,7 @@ query($q: String!) {
         baseRefName
         headRefName
         headRefOid
+        author { login }
         repository {
           nameWithOwner
           defaultBranchRef { name }
@@ -894,6 +920,11 @@ class PRSnap:
     head_repo: str = ""       # headRepository.nameWithOwner; differs from .repo
                               # on fork PRs. Used to suppress the fix URL when
                               # the head branch isn't on the base repo's origin.
+    author: str = ""          # PR author login ("" when unknown).
+    viewer_is_author: bool = True
+                              # False for someone else's PR (picked up by
+                              # pr_watcher_extra_search_queries or a --force on
+                              # their URL): review + calendar, but no fix entry.
 
 
 @dataclass(frozen=True)
@@ -1048,13 +1079,15 @@ def fmt_duration(sec: float) -> str:
 # ─── gh / GraphQL ──────────────────────────────────────────────────────────────
 
 
-def fetch_open_prs() -> list[PRSnap]:
+def _search_prs(query: str) -> list[PRSnap]:
     proc = subprocess.run(
-        ["gh", "api", "graphql", "-f", f"query={GRAPHQL_QUERY}", "-f", f"q={SEARCH_QUERY}"],
+        ["gh", "api", "graphql", "-f", f"query={GRAPHQL_QUERY}", "-f", f"q={query}"],
         capture_output=True, text=True, check=True,
     )
     payload = json.loads(proc.stdout)
-    nodes = payload.get("data", {}).get("search", {}).get("nodes", []) or []
+    data = payload.get("data", {}) or {}
+    viewer = ((data.get("viewer") or {}).get("login") or "")
+    nodes = (data.get("search", {}) or {}).get("nodes", []) or []
     out: list[PRSnap] = []
     for n in nodes:
         if not n:
@@ -1065,6 +1098,7 @@ def fetch_open_prs() -> list[PRSnap]:
         commit_nodes = ((n.get("commits") or {}).get("nodes") or [])
         latest_commit = (commit_nodes[-1] if commit_nodes else {}) or {}
         head_committed_at = ((latest_commit.get("commit") or {}).get("committedDate") or "")
+        author = ((n.get("author") or {}).get("login") or "")
         out.append(PRSnap(
             url=n["url"],
             number=int(n["number"]),
@@ -1079,7 +1113,38 @@ def fetch_open_prs() -> list[PRSnap]:
             head_committed_at=head_committed_at,
             head_branch=n.get("headRefName", "") or "",
             head_repo=head_repo,
+            author=author,
+            viewer_is_author=_viewer_is_author(author, viewer),
         ))
+    return out
+
+
+def _viewer_is_author(author: str, viewer: str) -> bool:
+    """Only a known, different author counts as someone else's PR: when either
+    login is missing we keep the old behaviour (treat it as yours)."""
+    if not author or not viewer:
+        return True
+    return author.lower() == viewer.lower()
+
+
+def fetch_open_prs() -> list[PRSnap]:
+    """Your own open PRs (SEARCH_QUERY, failure is fatal as before), then the
+    PRs of each pr_watcher_extra_search_queries entry. A failing extra query is
+    logged and skipped so it can never stop reviews of your own PRs. PRs are
+    de-duplicated by URL, first query wins."""
+    out = _search_prs(SEARCH_QUERY)
+    seen = {pr.url for pr in out}
+    for query in _read_extra_search_queries():
+        try:
+            extra = _search_prs(query)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError, ValueError) as e:
+            detail = getattr(e, "stderr", "") or str(e)
+            print(f"  warn: extra search query failed, skipped: {query!r}: {detail.strip()[:300]}", flush=True)
+            continue
+        for pr in extra:
+            if pr.url not in seen:
+                seen.add(pr.url)
+                out.append(pr)
     return out
 
 
@@ -1964,7 +2029,11 @@ def build_event(
             "",
             "─" * 40,
         ]
-        if fork:
+        if not pr.viewer_is_author:
+            fix_section.append(
+                f"别人提的 PR（作者 {pr.author or '未知'}），由作者自己修，不生成修复入口。"
+            )
+        elif fork:
             fix_section.append(
                 f"fork PR（head 在 {pr.head_repo or '未知 fork'}），"
                 f"暂不支持自动修复入口；请到对应 fork 本地手动 checkout。"
@@ -3002,7 +3071,7 @@ def _gh_view_force_pr(pr_url: str) -> PRSnap:
     before invoking --force, so this is safe."""
     forced = subprocess.run(
         ["gh", "pr", "view", pr_url,
-         "--json", "url,number,title,isDraft,baseRefName,headRefName,headRefOid,createdAt,updatedAt,headRepository,headRepositoryOwner"],
+         "--json", "url,number,title,isDraft,baseRefName,headRefName,headRefOid,createdAt,updatedAt,headRepository,headRepositoryOwner,author"],
         capture_output=True, text=True, check=True,
     )
     data = json.loads(forced.stdout)
@@ -3010,6 +3079,7 @@ def _gh_view_force_pr(pr_url: str) -> PRSnap:
     head_owner = (data.get("headRepositoryOwner") or {}).get("login") or ""
     head_name = (data.get("headRepository") or {}).get("name") or ""
     head_repo = f"{head_owner}/{head_name}" if head_owner and head_name else ""
+    author = (data.get("author") or {}).get("login") or ""
     return PRSnap(
         url=data["url"],
         number=int(data["number"]),
@@ -3023,7 +3093,22 @@ def _gh_view_force_pr(pr_url: str) -> PRSnap:
         updated_at=data.get("updatedAt", "") or "",
         head_branch=data.get("headRefName", "") or "",
         head_repo=head_repo,
+        author=author,
+        # Ask gh who we are only when the PR has an author to compare with.
+        viewer_is_author=_viewer_is_author(author, _gh_viewer_login() if author else ""),
     )
+
+
+def _gh_viewer_login() -> str:
+    """Login of the account gh is signed in as; "" when gh cannot tell."""
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "user", "--jq", ".login"],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return ""
+    return proc.stdout.strip()
 
 
 def _run_force(args, now: datetime) -> int:

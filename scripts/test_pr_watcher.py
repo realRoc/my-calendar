@@ -3479,6 +3479,126 @@ class ForkPRTests(unittest.TestCase):
         self.assertNotIn("mycalfix://", event.notes)
 
 
+class OthersPRTests(unittest.TestCase):
+    """pr_watcher_extra_search_queries brings in other people's PRs: they are
+    reviewed like yours, but the calendar event carries no fix entry."""
+
+    def _node(self, number, author, url=None):
+        return {
+            "url": url or f"https://github.com/org/repo/pull/{number}",
+            "number": number,
+            "title": f"PR {number}",
+            "isDraft": False,
+            "createdAt": "2026-12-15T00:00:00Z",
+            "updatedAt": "2026-12-15T00:00:00Z",
+            "commits": {"nodes": [{"commit": {"committedDate": "2026-12-15T00:00:00Z"}}]},
+            "baseRefName": "main",
+            "headRefName": f"feat-{number}",
+            "headRefOid": f"sha{number}",
+            "author": {"login": author} if author is not None else None,
+            "repository": {"nameWithOwner": "org/repo", "defaultBranchRef": {"name": "main"}},
+            "headRepository": {"nameWithOwner": "org/repo"},
+        }
+
+    def _payload(self, nodes, viewer="Me"):
+        return json.dumps({"data": {"viewer": {"login": viewer}, "search": {"issueCount": len(nodes), "nodes": nodes}}})
+
+    def _write_config(self, cfg) -> Path:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path = d / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return path
+
+    def test_extra_queries_config_validation(self):
+        self.assertEqual(pr_watcher._read_extra_search_queries(self._write_config({})), [])
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(
+                pr_watcher._read_extra_search_queries(self._write_config({"pr_watcher_extra_search_queries": "is:pr"})),
+                [],
+            )
+            self.assertEqual(
+                pr_watcher._read_extra_search_queries(self._write_config(
+                    {"pr_watcher_extra_search_queries": [" is:pr repo:org/repo ", "", 3]}
+                )),
+                ["is:pr repo:org/repo"],
+            )
+
+    def test_fetch_merges_extra_queries_and_marks_others(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            q = cmd[-1].split("=", 1)[1]
+            calls.append(q)
+            if q == pr_watcher.SEARCH_QUERY:
+                out = self._payload([self._node(1, "me")])
+            else:
+                # Own PR #1 again (dedup) + someone else's #2.
+                out = self._payload([self._node(1, "me"), self._node(2, "alice")])
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(pr_watcher, "_read_extra_search_queries", lambda: ["is:pr repo:org/repo -author:@me"]), \
+                mock.patch.object(pr_watcher.subprocess, "run", fake_run):
+            prs = pr_watcher.fetch_open_prs()
+
+        self.assertEqual(calls, [pr_watcher.SEARCH_QUERY, "is:pr repo:org/repo -author:@me"])
+        self.assertEqual([p.number for p in prs], [1, 2])
+        self.assertTrue(prs[0].viewer_is_author)
+        self.assertFalse(prs[1].viewer_is_author)
+        self.assertEqual(prs[1].author, "alice")
+
+    def test_failing_extra_query_keeps_own_prs(self):
+        def fake_run(cmd, **kwargs):
+            q = cmd[-1].split("=", 1)[1]
+            if q == pr_watcher.SEARCH_QUERY:
+                return subprocess.CompletedProcess(cmd, 0, stdout=self._payload([self._node(1, "me")]), stderr="")
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="bad query")
+
+        with mock.patch.object(pr_watcher, "_read_extra_search_queries", lambda: ["broken"]), \
+                mock.patch.object(pr_watcher.subprocess, "run", fake_run), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            prs = pr_watcher.fetch_open_prs()
+        self.assertEqual([p.number for p in prs], [1])
+        self.assertIn("extra search query failed", out.getvalue())
+
+    def test_unknown_author_counts_as_yours(self):
+        self.assertTrue(pr_watcher._viewer_is_author("", "me"))
+        self.assertTrue(pr_watcher._viewer_is_author("alice", ""))
+        self.assertTrue(pr_watcher._viewer_is_author("RealRoc", "realroc"))
+        self.assertFalse(pr_watcher._viewer_is_author("alice", "me"))
+
+    def test_build_event_for_others_pr_has_no_fix_entry(self):
+        from datetime import datetime
+        pr = pr_watcher.PRSnap(
+            url="https://github.com/org/repo/pull/2",
+            number=2,
+            title="Their PR",
+            is_draft=False,
+            repo="org/repo",
+            base="main",
+            default_branch="main",
+            head_sha="cafebabe",
+            head_branch="feat-2",
+            head_repo="org/repo",
+            author="alice",
+            viewer_is_author=False,
+        )
+        event = pr_watcher.build_event(
+            pr=pr,
+            result=pr_watcher.CodexResult(
+                thread_id="t-others", last_message="ok", exit_code=0,
+                jsonl_path=Path("/tmp/x.jsonl"), scratch_dir=Path("/tmp/scratch"),
+            ),
+            comment_url="https://github.com/org/repo/pull/2#issuecomment-9",
+            comment_body="结论：❌ 暂不可合并",
+            now=datetime(2026, 12, 15, 15, 0, 0),
+            origin_cwd="/path",
+        )
+        self.assertIn("作者 alice", event.notes)
+        self.assertNotIn("mycalfix://", event.notes)
+        self.assertNotIn("paste-ready", event.notes)
+
+
 class MigratePrEventUrlTests(unittest.TestCase):
     def test_notes_with_mycalfix_link_appends_link_and_open_command(self):
         import migrate_pr_event_urls
