@@ -16,8 +16,10 @@ handled in this order:
    are dropped from the diff and from the changed-file list.
 2. --omit-list FILE: paths to leave out of the diff (a list written by an
    earlier run, so the whole-function diff omits the same files as gh's diff).
-3. --max-file-bytes: a single file whose diff section is bigger than this is
-   left out of the diff.
+3. --max-file-bytes: only when the diff is over --max-total-bytes (or no total
+   is given), every file whose diff section is bigger than this is left out
+   first. Generated bundles are usually those, and dropping them all keeps the
+   hand-written files whole.
 4. --max-total-bytes: while the diff is still bigger than this, the largest
    remaining section is left out.
 
@@ -106,13 +108,21 @@ def apply_budget(
             excluded_paths.append(new)
         elif old in omit_paths or new in omit_paths:
             omitted.append((len(section), new))
-        elif max_file_bytes is not None and len(section) > max_file_bytes:
-            omitted.append((len(section), new))
         else:
             kept.append((new, section))
 
+    total = len(preamble) + sum(len(section) for _, section in kept)
+    # The per-file cap only applies once the diff is over budget: a PR that fits
+    # keeps every line in view, however big one of its files is.
+    if max_file_bytes is not None and (max_total_bytes is None or total > max_total_bytes):
+        for index, (name, section) in enumerate(kept):
+            if len(section) > max_file_bytes:
+                omitted.append((len(section), name))
+                total -= len(section)
+                kept[index] = (name, b"")
+        kept = [(name, section) for name, section in kept if section]
+
     if max_total_bytes is not None:
-        total = len(preamble) + sum(len(section) for _, section in kept)
         # Largest first: one generated bundle usually accounts for the excess, and
         # leaving it out keeps every hand-written file in view.
         for index in sorted(range(len(kept)), key=lambda i: len(kept[i][1]), reverse=True):

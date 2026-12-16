@@ -52,11 +52,16 @@ readonly FUNCTION_CONTEXT_MAX_BYTES="${REVIEW_FUNCTION_CONTEXT_MAX_BYTES:-600000
 # stdin input exceeds 10MB"). realRoc/dsh-screensaver#29 changed 5.5 KB of source
 # and ~12 MB of generated single-file `themes/*/index.html`, so all six attempts
 # failed and the SHA was never reviewed. A diff that size would not fit the
-# model's context either, so diff_budget.py leaves such files out of the prompt
-# diff instead (they stay under review and readable in the checkout): first any
-# one file whose diff is over FILE_DIFF_MAX_BYTES, then the largest remaining
-# files until the diff is under DIFF_MAX_BYTES, which sits near the largest diff
-# known to finish (teamo-tag#1002, ~491 KB) and far below the 10 MB limit.
+# model's context either, so diff_budget.py leaves files out of the prompt diff
+# instead (they stay under review, are named in the prompt and comment, and can
+# be read in the checkout). That only happens once the diff is over
+# DIFF_MAX_BYTES; a PR under it is sent whole, as before. Over it, every file
+# whose diff alone is over FILE_DIFF_MAX_BYTES goes first: a single-file diff
+# that big is nearly always generated output (bundle, lockfile, snapshot), so
+# hand-written files stay whole. Then the largest remaining files go until the
+# diff fits. DIFF_MAX_BYTES is a judgement, not a measurement: the largest diff
+# known to finish is teamo-tag#1002 (~491 KB, about 6 minutes), and 800 KB
+# leaves some room above that while staying far below the 10 MB stdin limit.
 readonly DIFF_BUDGET="$SCRIPT_DIR/diff_budget.py"
 readonly FILE_DIFF_MAX_BYTES="${REVIEW_FILE_DIFF_MAX_BYTES:-200000}"
 readonly DIFF_MAX_BYTES="${REVIEW_DIFF_MAX_BYTES:-800000}"
@@ -110,10 +115,11 @@ text is never copied into the review comment.
 --exclude-path (repeatable) drops generated files such as bundled builds or
 lockfiles from the diff Opus sees; the prompt lists what was left out.
 
-A file whose diff is too big for the prompt (REVIEW_FILE_DIFF_MAX_BYTES, default
-200000; the whole diff is kept under REVIEW_DIFF_MAX_BYTES, default 800000) is
-left out of the diff but stays under review: the prompt and the comment name it,
-and the reviewer can read it in the checkout.
+When the diff is over REVIEW_DIFF_MAX_BYTES (default 800000), files are left out
+of it until it fits, first any file whose own diff is over
+REVIEW_FILE_DIFF_MAX_BYTES (default 200000), then the largest. They stay under
+review: the prompt and the comment name them, and the reviewer can read them in
+the checkout.
 
 --model (default $PR_REVIEW_CLAUDE_MODEL or claude-opus-5-5) picks the Claude model.
 --auth (default $PR_REVIEW_AUTH or auto): auto runs on the Claude subscription and,
@@ -568,7 +574,7 @@ printf 'REVIEW_DIFF_BYTES=%s\n' "$(wc -c < "$DIFF_FILE" | tr -d ' ')"
         printf '%s\n' ''
         printf '%s\n' 'The changed files listed below (size of each one'"'"'s diff in bytes, then the path) have diffs too large for this prompt, most likely generated or bundled output, so their changes are left out of the diff. They are still part of this PR and of your review.'
         if [[ "$REPO_ACCESS" == "checkout" ]]; then
-            printf '%s\n' 'They exist in your working directory at the PR head, but you cannot see their base version. Inspect what you need with Grep, or Read with offset and limit; a file can be several MB, so never Read one whole. Check whether they look generated from source files that are in the diff, and say in the assessment what you checked in them.'
+            printf '%s\n' 'Files the PR keeps exist in your working directory at the PR head (a file the PR deletes is not there, which is expected), but you cannot see their base version. Inspect what you need with Grep, or Read with offset and limit; a file can be several MB, so never Read one whole. Check whether they look generated from source files that are in the diff, and say in the assessment what you checked in them.'
         else
             printf '%s\n' 'You cannot see their content this time. Do not guess at it; say in the assessment that these files were not reviewed.'
         fi

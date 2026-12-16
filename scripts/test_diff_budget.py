@@ -59,12 +59,19 @@ class ApplyBudgetTests(unittest.TestCase):
 
     def test_oversized_file_is_left_out_but_source_stays(self):
         diff = section("src/render.js", "setPixelRatio(1)") + big_theme("themes/aurora/index.html", 50_000)
-        trimmed, excluded, omitted = self.budget(diff, max_file_bytes=10_000, max_total_bytes=100_000)
+        trimmed, excluded, omitted = self.budget(diff, max_file_bytes=10_000, max_total_bytes=40_000)
         self.assertIn("setPixelRatio(1)", trimmed)
         self.assertNotIn("themes/aurora/index.html", trimmed)
         self.assertEqual(excluded, [])
         self.assertEqual([name for _, name in omitted], ["themes/aurora/index.html"])
         self.assertGreater(omitted[0][0], 50_000)
+
+    def test_big_file_stays_when_the_whole_diff_fits(self):
+        """A hand-written 50 KB refactor in a diff under budget keeps every line."""
+        diff = section("src/a.js", "a") + section("src/big.js", "b" * 50_000)
+        trimmed, _, omitted = self.budget(diff, max_file_bytes=10_000, max_total_bytes=100_000)
+        self.assertEqual(trimmed, diff)
+        self.assertEqual(omitted, [])
 
     def test_total_budget_drops_largest_files_first(self):
         diff = section("src/a.js", "a" * 3_000) + section("src/b.js", "b" * 6_000) + section("src/c.js", "c" * 1_000)

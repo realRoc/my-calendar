@@ -224,12 +224,12 @@ def _safe_file_name(name: str) -> str:
 
 def _omitted_section(omitted: list[tuple[int, str]], repo_access: bool) -> str:
     if repo_access:
-        how = "评审可以在仓库检出里按需搜索、分段读取它们，但看不到逐行改动"
+        how = "评审可以在仓库检出里按需搜索、分段读取它们（PR 删掉的文件除外），但看不到逐行改动"
     else:
         how = "这次没拉到仓库代码，评审没看到它们的内容"
     lines = [
-        f"**没放进 diff 的文件**：下面 {len(omitted)} 个文件改动太大（多半是生成的构建产物），"
-        f"放不进给评审看的 diff；{how}："
+        f"**没放进 diff 的文件**：整个 diff 太大，下面 {len(omitted)} 个文件（多半是生成的构建产物）"
+        f"没放进给评审看的 diff；{how}："
     ]
     ranked = sorted(omitted, key=lambda item: item[0], reverse=True)
     for size, name in ranked[:OMITTED_SHOWN_MAX]:

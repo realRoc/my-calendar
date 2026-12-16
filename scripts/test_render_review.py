@@ -138,7 +138,8 @@ class RenderReviewTests(unittest.TestCase):
         assessment, findings = self.review([], self.repo)
         omitted = [(4_000_000, "themes/b/index.html"), (7_500_000, "themes/a/index.html")]
         body = render_review.render(assessment, findings, repo_access=True, omitted=omitted)
-        self.assertIn("**没放进 diff 的文件**：下面 2 个文件", body)
+        self.assertIn("**没放进 diff 的文件**：整个 diff 太大，下面 2 个文件", body)
+        self.assertIn("PR 删掉的文件除外", body)
         self.assertIn("按需搜索、分段读取", body)
         self.assertLess(body.index("themes/a/index.html"), body.index("themes/b/index.html"))
         self.assertIn("- `themes/a/index.html`（diff 7.2 MB）", body)
