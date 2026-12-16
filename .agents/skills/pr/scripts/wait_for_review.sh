@@ -21,7 +21,8 @@ Usage:
 Polls the PR until a watcher review comment for the current head SHA exists
 (default timeout 3600s, poll every 30s). Prints:
   REVIEW_HEAD_SHA, REVIEW_COMMENT_URL, REVIEW_REVIEWER (评审模型 line), REVIEW_VERDICT,
-  REVIEW_RESULT = pass (✅) | fix (❌/⚠️) | unknown (no recognizable 结论 line)
+  REVIEW_RESULT = pass (✅) | fix (❌/⚠️) | unknown (no recognizable 结论 line),
+  and on pass REVIEW_NEXT saying the PR needs no more commits.
 Exit 0 when found, 3 on timeout (GitHub API errors are retried until then),
 4 when the PR is no longer open.
 A new commit during the wait restarts the wait for the new head.
@@ -122,6 +123,11 @@ while :; do
         fi
         echo "REVIEW_VERDICT=$verdict"
         echo "REVIEW_RESULT=$result"
+        # Agents read this line; a pass with P2 suggestions used to send the
+        # author session into another fix + review round (teamo-tag#1098).
+        if [[ "$result" == pass ]]; then
+            echo "REVIEW_NEXT=done: do not edit, commit or push for this PR, P2 suggestions included; list them in the report"
+        fi
         exit 0
     fi
     if [[ "$(date +%s)" -ge "$deadline" ]]; then
