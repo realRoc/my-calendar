@@ -1380,32 +1380,71 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         self.assertIn("kill -9", reviewer)
         self.assertIn("command -v timeout", reviewer)
 
-    def test_reviewer_defaults_to_low_effort_for_completion(self):
-        """The default is pick-the-one-that-finishes, not the deepest.
+    def test_reviewer_defaults_to_xhigh_effort_with_a_fitting_timeout(self):
+        """Depth over speed since 2026-12-16.
 
-        Measured on this repo's ~1300-line PR #48 diff: `low` returned in
-        ~450s, `medium` exceeded 1800s, and `high` never emitted
-        structured_output. Only `low` completes on a diff that size.
-
-        The accepted cost: on that same diff `low` returned an empty findings
-        array while the Codex reviewer found two real blockers. A clean low
-        verdict on a large PR is therefore weak evidence, not clearance.
+        `low` with no tools passed 525 of 527 teamo-tag reviews, #1054 among
+        them, which shipped a site-wide `database is locked`. With a checkout,
+        xhigh found that lock in ~330s on the same ~1000-line PR. The level is
+        still overridable, an unknown level is rejected rather than silently
+        downgraded, and the per-attempt bound must fit the default level.
         """
         reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
-        self.assertIn('REVIEW_EFFORT="${REVIEW_EFFORT:-low}"', reviewer)
-        # Level is still passed through the variable, so the override works and
-        # an unknown level is rejected rather than silently downgraded.
-        self.assertIn('--effort "$REVIEW_EFFORT"', reviewer)
+        self.assertIn('REVIEW_EFFORT="${REVIEW_EFFORT:-xhigh}"', reviewer)
+        self.assertIn('--effort "$effort"', reviewer)
         self.assertIn("REVIEW_EFFORT must be one of", reviewer)
-        # The bound must fit the default level, or every run fails on timeout.
-        self.assertIn('REVIEW_TIMEOUT_SEC="${REVIEW_TIMEOUT_SEC:-900}"', reviewer)
+        self.assertIn('REVIEW_TIMEOUT_SEC="${REVIEW_TIMEOUT_SEC:-1500}"', reviewer)
+        # The API fallback is ~10x slower for the same work (#1089: 1202s at
+        # xhigh vs 108s on the subscription), so it runs one level lower.
+        self.assertIn('REVIEW_API_EFFORT="${REVIEW_API_EFFORT:-high}"', reviewer)
+        self.assertIn('[[ "$provider" == "$PROVIDER_API" ]] && effort="$REVIEW_API_EFFORT"', reviewer)
+        self.assertIn("REVIEW_API_EFFORT must be one of", reviewer)
+
+    def test_reviewer_reads_the_checkout_with_read_only_tools_only(self):
+        """Repository access must not become a way to read or run anything else.
+
+        The PR is untrusted: no Bash (its code never runs here), dontAsk keeps
+        reads inside the working directory, and symlinks are checked out as
+        plain files so a PR cannot link the reviewer to ~/.ssh.
+        """
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        self.assertIn('REVIEW_TOOLS="Read,Grep,Glob"', reviewer)
+        self.assertIn('tool_args=(--permission-mode dontAsk --tools "$REVIEW_TOOLS")', reviewer)
+        self.assertIn('review_cwd="$CHECKOUT_DIR"', reviewer)
+        self.assertIn("core.symlinks=false", reviewer)
+        self.assertNotIn("Bash", reviewer.split('REVIEW_TOOLS="', 1)[1].split('"', 1)[0])
+        self.assertNotIn("--allowedTools", reviewer)
+        self.assertNotIn("bypassPermissions", reviewer)
+        # The checkout is removed with the other temp files.
+        self.assertIn('rm -rf "$CHECKOUT_DIR"', reviewer)
+        # Without a checkout the run is diff-only and the renderer is told so.
+        self.assertIn('renderer_args+=(--repo-dir "$CHECKOUT_DIR")', reviewer)
+
+    def test_reviewer_retries_with_the_rejection_reason_and_sweeps_killed_checkouts(self):
+        """An xhigh attempt takes minutes, so a retry must not repeat the same
+        invalid output blindly; and a run the watcher SIGKILLs never runs its
+        EXIT trap, so its checkout is swept by a later run."""
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        self.assertIn("<previous_attempt_rejected>", reviewer)
+        self.assertIn('ATTEMPT_PROMPT_FILE="$RETRY_PROMPT_FILE"', reviewer)
+        self.assertIn("-name 'opus-pr-review-git.*' -mmin +120", reviewer)
+        # Excluded generated files are removed from the checkout too.
+        self.assertIn('rm -f "$CHECKOUT_DIR/$excluded"', reviewer)
+
+    def test_reviewer_covers_the_six_aspects(self):
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        for aspect in ("correctness", "complexity", "performance", "repo_conflict", "comments", "pr_description"):
+            self.assertIn(f'"{aspect}"', reviewer)
+            self.assertIn(f"{aspect}: ", reviewer)
+        self.assertIn('"enum":["P0","P1","P2"]', reviewer)
 
     def test_reviewer_sees_whole_functions_and_never_p0s_unseen_code(self):
         """teamo-tag#1002 got a false P0 from a 3-line-context diff.
 
         The reviewer claimed `row` was a detached ORM object; the unchanged line
         that re-fetched it sat two lines above the hunk, outside gh's diff, and
-        the reviewer has no tools to look. Each change is now shown inside its
+        the reviewer had no tools to look (it now has a checkout, but falls
+        back to diff-only when the checkout cannot be fetched). Each change is now shown inside its
         whole function, falling back to gh's diff on any failure or when the
         whole-function diff is too big, and a P0 may not rest on unseen code.
         """
@@ -1420,8 +1459,8 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         # gh's diff is still fetched first, so it is there to fall back on.
         self.assertIn('gh pr diff "$PR_URL" > "$DIFF_FILE"', reviewer)
         self.assertIn("Never report a P0 whose failure scenario depends on unseen code", reviewer)
-        # The reviewer stays tool-less: wider context, not repository access.
-        self.assertIn('--tools ""', reviewer)
+        # The diff-only fallback (no checkout) stays tool-less.
+        self.assertIn('tool_args=(--permission-mode plan --tools "")', reviewer)
 
     def test_poster_rechecks_head_after_claim_and_after_publish(self):
         """The head can move while the claim or the comment is in flight.

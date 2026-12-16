@@ -553,11 +553,12 @@ REVIEW_MODEL_METADATA_PREFIX = "<!-- pr-review-model:"
 # is accepted only as the script's own fallback (review_with_opus.sh --auth auto).
 OPUS_FALLBACK_REQUIRED_PROVIDER = "claude-subscription"
 CLAUDE_REVIEW_PROVIDERS = frozenset({"claude-subscription", "teamorouter-api"})
-# The fallback runs after Codex already spent its time, inside a tick that
-# reviews PRs one by one, so cap it: 2 reviewer attempts × 900s + gh round
-# trips (REVIEW_MAX_ATTEMPTS in the environment still wins).
+# Cap the Claude reviewer run: 2 reviewer attempts × REVIEW_TIMEOUT_SEC (1500s,
+# sized for xhigh effort reading the repository) + checkout and gh round trips
+# (REVIEW_MAX_ATTEMPTS in the environment still wins). A normal run takes 2–10
+# minutes; the cap only matters when an attempt hangs.
 OPUS_FALLBACK_MAX_ATTEMPTS = "2"
-OPUS_FALLBACK_TIMEOUT_SEC = 35 * 60
+OPUS_FALLBACK_TIMEOUT_SEC = 55 * 60
 # A watcher-owned pending claim (poll / force / restart) is held together with
 # the per-PR flock for the whole run. Anyone who can take the flock therefore
 # knows the owner is gone and must not wait PENDING_REVIEW_STALE_SEC for it.
