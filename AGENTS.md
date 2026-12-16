@@ -406,7 +406,7 @@ my-calendar = 多个互相独立的模块（节日 / PR 监控 / health / 未来
 
 ### 评审不过谁来修：原会话（2026-11-24 起）
 
-- 修复在写这个 PR 的会话里做：`/pr` 第 4 步 `wait_for_review.sh` 等到评论，按 `REVIEW_RESULT` 走——`pass` 停；`fix` 先核对远端头部和本地 `HEAD` 都是被评审的 SHA（远端已变就回去等；本地落后就快进；超前或分叉就停），再在原会话里修 Blocker / P0（Claude 评审的「合并前要改」：P0 和 P1；P2「建议」挑便宜的改）、跑自检、普通 `git push`，pre-push hook 触发下一轮评审，再等；连续 5 轮不过、推送被别人抢先且 `--ff-only` 合不上、要做设计决定、或连续两次等超时，就停下交给人。
+- 修复在写这个 PR 的会话里做：`/pr` 第 4 步 `wait_for_review.sh` 等到评论，按 `REVIEW_RESULT` 走——`pass` 停，这个 PR 不再改代码、不再推送，P2「建议」也不改（每推一次都要对新 head 重新评审，改一个不挡合并的 P2 就多一整轮开发和评审，teamo-tag#1098 因此多跑了两轮），只在报告里列出来让人定，PR 正文可以用 `gh pr edit` 改（不产生提交、不触发评审）；`fix` 先核对远端头部和本地 `HEAD` 都是被评审的 SHA（远端已变就回去等；本地落后就快进；超前或分叉就停），再在原会话里修 Blocker / P0（Claude 评审的「合并前要改」：P0 和 P1；P2「建议」反正这轮要推，只顺带改几行就完、不用加测试的，比如补注释、改 PR 正文；要加参数、分支、异常处理或测试的不改，列进报告）、跑自检、普通 `git push`，pre-push hook 触发下一轮评审，再等；连续 5 轮不过、推送被别人抢先且 `--ff-only` 合不上、要做设计决定、或连续两次等超时，就停下交给人。
 - watcher **不再**自己起修复会话。原先的自动修复循环（`maybe_start_auto_fix` → `MYCALFIX_MODE=yolo launch_fix.sh`）已删：它在 Terminal 新开一个 claude 会话，从当时的远端头部建临时 worktree，和还在等评审的原会话同时修同一组 blocker。原会话先推，临时会话就基于旧提交、推送被拒，停在没人看的窗口里问人（11-24 晚 teamo-tag#772、teamo-router#1425、askmanyai#652 各开了 1–3 个，一个都没进 PR）。
 - 没人在等的 PR（原会话已关、launchd 首评）：照旧只写日历事件 + 通知，事件描述里的 MyCalFix 链接由人点了再修。
 - 配置里的 `auto_fix` 和 `--reset-auto-fix` 一并删除；旧 config 里残留的 `auto_fix` 键会被忽略。

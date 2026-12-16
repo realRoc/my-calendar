@@ -1718,6 +1718,8 @@ class WaitForReviewResultTests(unittest.TestCase):
                 self.assertIn(f"REVIEW_HEAD_SHA={self.HEAD}", result.stdout)
                 self.assertIn("REVIEW_COMMENT_URL=https://github.com/o/r/pull/1#issuecomment-9", result.stdout)
                 self.assertIn(f"REVIEW_RESULT={expected}", result.stdout)
+                # Only a pass tells the author session to stop pushing.
+                self.assertEqual("REVIEW_NEXT=done" in result.stdout, expected == "pass")
 
     def test_review_for_a_head_that_moved_during_the_lookup_is_not_reported(self):
         # Head is A when the poll starts, B by the time the comments are read.
