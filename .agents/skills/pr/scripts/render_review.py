@@ -10,7 +10,18 @@ import sys
 from pathlib import Path
 
 
-SEVERITIES = {"P0", "P1"}
+SEVERITIES = ("P0", "P1", "P2")
+# P0 and P1 block the merge; P2 is advice the author may take or leave.
+BLOCKING = {"P0", "P1"}
+# Review aspects in the order the comment shows them, with their visible names.
+CATEGORIES = {
+    "correctness": "正确性与安全",
+    "complexity": "系统复杂度",
+    "performance": "性能影响",
+    "repo_conflict": "与仓库现有内容冲突",
+    "comments": "代码注释",
+    "pr_description": "PR 说明",
+}
 FORBIDDEN_TEXT = (
     "ai-coauthor:",
     "pr-watcher-head-sha:",
@@ -50,7 +61,33 @@ def load_changed_files(path: Path) -> set[str]:
     return files
 
 
-def load_findings(path: Path, changed_files: set[str]) -> list[dict[str, object]]:
+def _repo_file_lines(repo_dir: Path, file_name: str) -> int | None:
+    """Line count of a file in the reviewed checkout, or None when it is not one.
+
+    The reviewer may cite unchanged files it read (a caller, a rule in
+    AGENTS.md); the citation must still point at a real file inside the
+    checkout, so a made-up or escaping path is rejected and retried.
+    """
+    if file_name.startswith("/") or "\\" in file_name:
+        return None
+    root = repo_dir.resolve()
+    candidate = root / file_name
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if root not in resolved.parents or not resolved.is_file() or candidate.is_symlink():
+        return None
+    try:
+        with resolved.open("rb") as handle:
+            return sum(1 for _ in handle)
+    except OSError:
+        return None
+
+
+def load_review(
+    path: Path, changed_files: set[str], repo_dir: Path | None = None
+) -> tuple[dict[str, str], list[dict[str, object]]]:
     try:
         wrapper = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -61,6 +98,17 @@ def load_findings(path: Path, changed_files: set[str]) -> list[dict[str, object]
     structured = wrapper.get("structured_output")
     if not isinstance(structured, dict):
         raise ReviewValidationError("Claude result has no structured_output object")
+    if set(structured) != {"assessment", "findings"}:
+        raise ReviewValidationError("structured_output must hold exactly assessment and findings")
+    raw_assessment = structured.get("assessment")
+    if not isinstance(raw_assessment, dict) or set(raw_assessment) != set(CATEGORIES):
+        raise ReviewValidationError("assessment must have exactly one line per review aspect")
+    assessment: dict[str, str] = {}
+    for key in CATEGORIES:
+        text = _require_single_line(raw_assessment.get(key), f"assessment.{key}", 400)
+        if _contains_forbidden_text(text):
+            raise ReviewValidationError(f"assessment.{key} contains caller-owned or process text")
+        assessment[key] = text
     findings = structured.get("findings")
     if not isinstance(findings, list) or len(findings) > 20:
         raise ReviewValidationError("findings must be an array with at most 20 entries")
@@ -71,24 +119,45 @@ def load_findings(path: Path, changed_files: set[str]) -> list[dict[str, object]
         label = f"findings[{index}]"
         if not isinstance(finding, dict):
             raise ReviewValidationError(f"{label} must be an object")
-        if set(finding) != {"severity", "title", "file", "line", "body"}:
+        if set(finding) != {"severity", "category", "title", "file", "line", "body"}:
             raise ReviewValidationError(f"{label} has unexpected or missing fields")
 
         severity = finding.get("severity")
         if severity not in SEVERITIES:
-            raise ReviewValidationError(f"{label}.severity must be P0 or P1")
+            raise ReviewValidationError(f"{label}.severity must be one of {', '.join(SEVERITIES)}")
+        category = finding.get("category")
+        if category not in CATEGORIES:
+            raise ReviewValidationError(f"{label}.category is not a review aspect")
         title = _require_single_line(finding.get("title"), f"{label}.title", 140)
-        file_name = _require_single_line(finding.get("file"), f"{label}.file", 500)
-        body = _require_single_line(finding.get("body"), f"{label}.body", 1000)
+        body = _require_single_line(finding.get("body"), f"{label}.body", 1200)
+        file_value = finding.get("file")
         line = finding.get("line")
-        if not isinstance(line, int) or isinstance(line, bool) or line < 1:
-            raise ReviewValidationError(f"{label}.line must be a positive integer")
-        if file_name not in changed_files:
-            raise ReviewValidationError(f"{label}.file is not changed by this PR: {file_name}")
+        if not isinstance(file_value, str):
+            raise ReviewValidationError(f"{label}.file must be a string")
+        if not isinstance(line, int) or isinstance(line, bool) or line < 0:
+            raise ReviewValidationError(f"{label}.line must be a non-negative integer")
+        file_name = file_value.strip()
+        if category == "pr_description" and not file_name:
+            # About the PR title/body, which has no file or line.
+            if line != 0:
+                raise ReviewValidationError(f"{label} has a line but no file")
+        else:
+            file_name = _require_single_line(file_name, f"{label}.file", 500)
+            if line < 1:
+                raise ReviewValidationError(f"{label}.line must be a positive integer")
+            if file_name not in changed_files:
+                file_lines = _repo_file_lines(repo_dir, file_name) if repo_dir else None
+                if file_lines is None:
+                    raise ReviewValidationError(
+                        f"{label}.file is neither changed by this PR nor a file in the checkout: {file_name}"
+                    )
+                if line > file_lines:
+                    raise ReviewValidationError(f"{label}.line is past the end of {file_name}")
         if _contains_forbidden_text(title) or _contains_forbidden_text(body):
             raise ReviewValidationError(f"{label} contains caller-owned or process text")
-        if re.search(r"(^|\s)P[23](\s|$)", title, flags=re.IGNORECASE):
-            raise ReviewValidationError(f"{label}.title contains a forbidden severity")
+        # The renderer prints the severity; one inside the title could contradict it.
+        if re.search(r"(^|\s)P[0-3](\s|$)", title, flags=re.IGNORECASE):
+            raise ReviewValidationError(f"{label}.title contains a severity")
 
         dedupe_key = (file_name, line, title)
         if dedupe_key in seen:
@@ -97,6 +166,7 @@ def load_findings(path: Path, changed_files: set[str]) -> list[dict[str, object]
         validated.append(
             {
                 "severity": severity,
+                "category": category,
                 "title": title,
                 "file": file_name,
                 "line": line,
@@ -104,20 +174,54 @@ def load_findings(path: Path, changed_files: set[str]) -> list[dict[str, object]
             }
         )
 
-    return validated
+    return assessment, validated
 
 
-def render(findings: list[dict[str, object]]) -> str:
-    parts: list[str] = []
-    for finding in findings:
-        parts.append(
-            f"### {finding['severity']} — {finding['title']}\n\n"
-            f"`{finding['file']}:{finding['line']}`\n\n"
-            f"{finding['body']}"
-        )
-    if not parts:
-        parts.append("未发现 P0/P1 级别问题。")
-    conclusion = "结论：❌ 暂不可合并" if any(f["severity"] == "P0" for f in findings) else "结论：✅ 可以合并"
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def _location(finding: dict[str, object]) -> str:
+    if not finding["file"]:
+        return "PR 标题和正文"
+    return f"`{finding['file']}:{finding['line']}`"
+
+
+def render(
+    assessment: dict[str, str], findings: list[dict[str, object]], *, repo_access: bool
+) -> str:
+    """Render the comment body. The last line is the only 结论 line.
+
+    The aspect table is always there, so a pass says what was checked instead
+    of a bare "nothing found" that cannot be told apart from not looking.
+    """
+    if repo_access:
+        scope = "**评审范围**：PR 改动，加上 head commit 上相关的调用方、存储、配置、仓库规则和文档"
+    else:
+        scope = "**评审范围**：⚠️ 这次没拉到仓库代码，只看了 diff，没发现问题也只是弱证据"
+    parts = [scope, "| 方面 | 查了什么、结论 |\n| --- | --- |\n" + "\n".join(
+        f"| {name} | {_cell(assessment[key])} |" for key, name in CATEGORIES.items()
+    )]
+    order = {severity: index for index, severity in enumerate(SEVERITIES)}
+    ranked = sorted(findings, key=lambda f: order[str(f["severity"])])
+    blocking = [f for f in ranked if f["severity"] in BLOCKING]
+    advice = [f for f in ranked if f["severity"] not in BLOCKING]
+    if blocking:
+        parts.append("### 合并前要改")
+        for finding in blocking:
+            parts.append(
+                f"#### {finding['severity']} · {CATEGORIES[str(finding['category'])]} — {finding['title']}\n\n"
+                f"{_location(finding)}\n\n"
+                f"{finding['body']}"
+            )
+    if advice:
+        parts.append("### 建议（P2，不挡合并）")
+        parts.append("\n".join(
+            f"- **{CATEGORIES[str(f['category'])]}** — {f['title']}（{_location(f)}）：{f['body']}" for f in advice
+        ))
+    if not findings:
+        parts.append("没有发现需要改的问题。")
+    conclusion = "结论：❌ 暂不可合并" if blocking else "结论：✅ 可以合并"
     return "\n\n".join(parts) + f"\n\n{conclusion}\n"
 
 
@@ -126,16 +230,24 @@ def main() -> int:
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--changed-files", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--repo-dir",
+        type=Path,
+        help="checkout of the reviewed commit; without it the review was diff-only",
+    )
     args = parser.parse_args()
 
     try:
         changed_files = load_changed_files(args.changed_files)
-        findings = load_findings(args.input, changed_files)
-        args.output.write_text(render(findings), encoding="utf-8")
+        assessment, findings = load_review(args.input, changed_files, args.repo_dir)
+        args.output.write_text(
+            render(assessment, findings, repo_access=args.repo_dir is not None), encoding="utf-8"
+        )
     except (OSError, ReviewValidationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(f"REVIEW_FINDING_COUNT={len(findings)}")
+    print(f"REVIEW_BLOCKING_COUNT={sum(1 for f in findings if f['severity'] in BLOCKING)}")
     print("REVIEW_RENDER=ok")
     return 0
 
