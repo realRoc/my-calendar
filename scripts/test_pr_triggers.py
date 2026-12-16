@@ -1391,9 +1391,14 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         """
         reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
         self.assertIn('REVIEW_EFFORT="${REVIEW_EFFORT:-xhigh}"', reviewer)
-        self.assertIn('--effort "$REVIEW_EFFORT"', reviewer)
+        self.assertIn('--effort "$effort"', reviewer)
         self.assertIn("REVIEW_EFFORT must be one of", reviewer)
         self.assertIn('REVIEW_TIMEOUT_SEC="${REVIEW_TIMEOUT_SEC:-1500}"', reviewer)
+        # The API fallback is ~10x slower for the same work (#1089: 1202s at
+        # xhigh vs 108s on the subscription), so it runs one level lower.
+        self.assertIn('REVIEW_API_EFFORT="${REVIEW_API_EFFORT:-high}"', reviewer)
+        self.assertIn('[[ "$provider" == "$PROVIDER_API" ]] && effort="$REVIEW_API_EFFORT"', reviewer)
+        self.assertIn("REVIEW_API_EFFORT must be one of", reviewer)
 
     def test_reviewer_reads_the_checkout_with_read_only_tools_only(self):
         """Repository access must not become a way to read or run anything else.
@@ -1414,6 +1419,17 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         self.assertIn('rm -rf "$CHECKOUT_DIR"', reviewer)
         # Without a checkout the run is diff-only and the renderer is told so.
         self.assertIn('renderer_args+=(--repo-dir "$CHECKOUT_DIR")', reviewer)
+
+    def test_reviewer_retries_with_the_rejection_reason_and_sweeps_killed_checkouts(self):
+        """An xhigh attempt takes minutes, so a retry must not repeat the same
+        invalid output blindly; and a run the watcher SIGKILLs never runs its
+        EXIT trap, so its checkout is swept by a later run."""
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        self.assertIn("<previous_attempt_rejected>", reviewer)
+        self.assertIn('ATTEMPT_PROMPT_FILE="$RETRY_PROMPT_FILE"', reviewer)
+        self.assertIn("-name 'opus-pr-review-git.*' -mmin +120", reviewer)
+        # Excluded generated files are removed from the checkout too.
+        self.assertIn('rm -f "$CHECKOUT_DIR/$excluded"', reviewer)
 
     def test_reviewer_covers_the_six_aspects(self):
         reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")

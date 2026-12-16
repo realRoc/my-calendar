@@ -199,7 +199,7 @@ def render(
         scope = "**评审范围**：PR 改动，加上 head commit 上相关的调用方、存储、配置、仓库规则和文档"
     else:
         scope = "**评审范围**：⚠️ 这次没拉到仓库代码，只看了 diff，没发现问题也只是弱证据"
-    parts = [scope, "| 方面 | 查了什么、结论 |\n| --- | --- |\n" + "\n".join(
+    parts = [scope, "| 方面 | 查了什么、怎么看 |\n| --- | --- |\n" + "\n".join(
         f"| {name} | {_cell(assessment[key])} |" for key, name in CATEGORIES.items()
     )]
     order = {severity: index for index, severity in enumerate(SEVERITIES)}
