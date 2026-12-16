@@ -1313,6 +1313,7 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         "review_with_opus.sh",
         "review_and_post.sh",
         "render_review.py",
+        "diff_budget.py",
         "release_current_session_claim.py",
     )
 
@@ -1430,6 +1431,18 @@ class PrSkillReviewerConsolidationTests(unittest.TestCase):
         self.assertIn("-name 'opus-pr-review-git.*' -mmin +120", reviewer)
         # Excluded generated files are removed from the checkout too.
         self.assertIn('rm -f "$CHECKOUT_DIR/$excluded"', reviewer)
+
+    def test_reviewer_keeps_the_prompt_diff_under_budget(self):
+        """dsh-screensaver#29: a 12 MB generated diff went past the CLI's 10 MB
+        stdin limit and every attempt failed. Oversized files are left out of
+        the diff (and named in the prompt and comment); see test_diff_budget.py."""
+        reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")
+        self.assertIn('FILE_DIFF_MAX_BYTES="${REVIEW_FILE_DIFF_MAX_BYTES:-200000}"', reviewer)
+        self.assertIn('DIFF_MAX_BYTES="${REVIEW_DIFF_MAX_BYTES:-800000}"', reviewer)
+        self.assertIn('--max-total-bytes "$DIFF_MAX_BYTES"', reviewer)
+        self.assertIn('--omit-list "$OMITTED_FILE"', reviewer)
+        self.assertIn('renderer_args+=(--omitted-files "$OMITTED_FILE")', reviewer)
+        self.assertIn("<untrusted_omitted_files>", reviewer)
 
     def test_reviewer_covers_the_six_aspects(self):
         reviewer = (self.SKILL / "scripts" / "review_with_opus.sh").read_text(encoding="utf-8")

@@ -48,6 +48,18 @@ readonly REVIEW_TOOLS="Read,Grep,Glob"
 # context) to ~491 KB and its review still finished in ~6 minutes; past this the
 # 3-line diff is used so a huge PR does not blow the timeout above.
 readonly FUNCTION_CONTEXT_MAX_BYTES="${REVIEW_FUNCTION_CONTEXT_MAX_BYTES:-600000}"
+# The prompt goes to `claude` over stdin, which refuses more than 10 MB ("piped
+# stdin input exceeds 10MB"). realRoc/dsh-screensaver#29 changed 5.5 KB of source
+# and ~12 MB of generated single-file `themes/*/index.html`, so all six attempts
+# failed and the SHA was never reviewed. A diff that size would not fit the
+# model's context either, so diff_budget.py leaves such files out of the prompt
+# diff instead (they stay under review and readable in the checkout): first any
+# one file whose diff is over FILE_DIFF_MAX_BYTES, then the largest remaining
+# files until the diff is under DIFF_MAX_BYTES, which sits near the largest diff
+# known to finish (teamo-tag#1002, ~491 KB) and far below the 10 MB limit.
+readonly DIFF_BUDGET="$SCRIPT_DIR/diff_budget.py"
+readonly FILE_DIFF_MAX_BYTES="${REVIEW_FILE_DIFF_MAX_BYTES:-200000}"
+readonly DIFF_MAX_BYTES="${REVIEW_DIFF_MAX_BYTES:-800000}"
 
 PR_URL=""
 OUTPUT_FILE=""
@@ -66,8 +78,12 @@ FUNCTION_DIFF_FILE=""
 CHECKOUT_DIR=""
 RETRY_PROMPT_FILE=""
 RENDER_ERROR_FILE=""
+EXCLUDED_FILE=""
+OMITTED_FILE=""
 
 cleanup() {
+    [[ -n "${EXCLUDED_FILE:-}" ]] && rm -f "$EXCLUDED_FILE"
+    [[ -n "${OMITTED_FILE:-}" ]] && rm -f "$OMITTED_FILE"
     [[ -n "${FUNCTION_DIFF_FILE:-}" ]] && rm -f "$FUNCTION_DIFF_FILE"
     [[ -n "${CHECKOUT_DIR:-}" ]] && rm -rf "$CHECKOUT_DIR"
     [[ -n "${RETRY_PROMPT_FILE:-}" ]] && rm -f "$RETRY_PROMPT_FILE"
@@ -93,6 +109,11 @@ text is never copied into the review comment.
 
 --exclude-path (repeatable) drops generated files such as bundled builds or
 lockfiles from the diff Opus sees; the prompt lists what was left out.
+
+A file whose diff is too big for the prompt (REVIEW_FILE_DIFF_MAX_BYTES, default
+200000; the whole diff is kept under REVIEW_DIFF_MAX_BYTES, default 800000) is
+left out of the diff but stays under review: the prompt and the comment name it,
+and the reviewer can read it in the checkout.
 
 --model (default $PR_REVIEW_CLAUDE_MODEL or claude-opus-5-5) picks the Claude model.
 --auth (default $PR_REVIEW_AUTH or auto): auto runs on the Claude subscription and,
@@ -176,6 +197,14 @@ need_cmd python3
 if [[ ! -f "$RENDERER" ]]; then
     echo "ERROR: review renderer is missing: $RENDERER" >&2
     exit 1
+fi
+if [[ ! -f "$DIFF_BUDGET" ]]; then
+    echo "ERROR: diff budget helper is missing: $DIFF_BUDGET" >&2
+    exit 1
+fi
+if [[ ! "$FILE_DIFF_MAX_BYTES" =~ ^[1-9][0-9]*$ ]] || [[ ! "$DIFF_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: REVIEW_FILE_DIFF_MAX_BYTES and REVIEW_DIFF_MAX_BYTES must be positive integers" >&2
+    exit 2
 fi
 if [[ ! "$REVIEW_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || [[ "$REVIEW_MAX_ATTEMPTS" -gt 5 ]]; then
     echo "ERROR: REVIEW_MAX_ATTEMPTS must be an integer from 1 to 5" >&2
@@ -450,6 +479,10 @@ function_context_diff() {
         git -c core.quotePath=false diff -W --no-color --no-ext-diff --no-textconv \
             --src-prefix=a/ --dst-prefix=b/ refs/review/base refs/review/head > "$out"
     ) || return 1
+    # Leave out the same files as gh's diff below, so both diffs name the same
+    # omitted files whichever one the reviewer gets.
+    python3 "$DIFF_BUDGET" --diff "$out" --omit-list "$OMITTED_FILE" \
+        "${exclude_args[@]+"${exclude_args[@]}"}" || return 1
     [[ -s "$out" ]] && [[ "$(wc -c < "$out")" -le "$FUNCTION_CONTEXT_MAX_BYTES" ]]
 }
 
@@ -457,6 +490,38 @@ REPO_ACCESS="none"
 DIFF_CONTEXT="hunk"
 if prepare_checkout 2>/dev/null; then
     REPO_ACCESS="checkout"
+else
+    [[ -n "$CHECKOUT_DIR" ]] && rm -rf "$CHECKOUT_DIR"
+    CHECKOUT_DIR=""
+fi
+
+# Fit gh's diff into the prompt budget: drop --exclude-path matches (from the
+# changed-file list too) and leave oversized files out of the diff. The sizes
+# are measured on this 3-line diff, so whether a file is left out does not
+# depend on how big its enclosing functions are.
+EXCLUDED_FILE="$(mktemp "${TMPDIR:-/tmp}/opus-pr-review-excluded.XXXXXX")"
+OMITTED_FILE="$(mktemp "${TMPDIR:-/tmp}/opus-pr-review-omitted.XXXXXX")"
+exclude_args=()
+if [[ ${#EXCLUDE_PATHS[@]} -gt 0 ]]; then
+    for glob in "${EXCLUDE_PATHS[@]}"; do
+        exclude_args+=(--exclude "$glob")
+    done
+fi
+python3 "$DIFF_BUDGET" --diff "$DIFF_FILE" --changed-files "$CHANGED_FILES_FILE" \
+    --max-file-bytes "$FILE_DIFF_MAX_BYTES" --max-total-bytes "$DIFF_MAX_BYTES" \
+    --excluded-out "$EXCLUDED_FILE" --omitted-out "$OMITTED_FILE" \
+    "${exclude_args[@]+"${exclude_args[@]}"}"
+if [[ ! -s "$CHANGED_FILES_FILE" ]]; then
+    echo "ERROR: every changed file matched --exclude-path; nothing left to review" >&2
+    exit 1
+fi
+if [[ ! -s "$DIFF_FILE" && ! -s "$OMITTED_FILE" ]]; then
+    echo "ERROR: PR diff is empty after --exclude-path; nothing left to review" >&2
+    exit 1
+fi
+EXCLUDED_LIST="$(command cat "$EXCLUDED_FILE")"
+
+if [[ "$REPO_ACCESS" == "checkout" ]]; then
     FUNCTION_DIFF_FILE="$(mktemp "${TMPDIR:-/tmp}/opus-pr-review-fndiff.XXXXXX")"
     if function_context_diff "$FUNCTION_DIFF_FILE" 2>/dev/null; then
         mv "$FUNCTION_DIFF_FILE" "$DIFF_FILE"
@@ -465,51 +530,20 @@ if prepare_checkout 2>/dev/null; then
         rm -f "$FUNCTION_DIFF_FILE"
     fi
     FUNCTION_DIFF_FILE=""
-else
-    [[ -n "$CHECKOUT_DIR" ]] && rm -rf "$CHECKOUT_DIR"
-    CHECKOUT_DIR=""
+    # Excluded generated files are removed from the checkout too, so the
+    # reviewer cannot read them. Omitted (oversized) files stay readable.
+    while IFS= read -r excluded; do
+        [[ -n "$excluded" && "$excluded" != /* && "/$excluded/" != */../* ]] || continue
+        rm -f "$CHECKOUT_DIR/$excluded"
+    done <<<"$EXCLUDED_LIST"
 fi
 echo "REVIEW_REPO_ACCESS=$REPO_ACCESS"
 echo "REVIEW_DIFF_CONTEXT=$DIFF_CONTEXT"
-EXCLUDED_LIST=""
 if [[ ${#EXCLUDE_PATHS[@]} -gt 0 ]]; then
-    # Drop whole per-file sections of the unified diff whose path (old or new side)
-    # matches a glob, and drop those paths from the changed-file list too.
-    EXCLUDED_LIST="$(python3 - "$DIFF_FILE" "$CHANGED_FILES_FILE" "${EXCLUDE_PATHS[@]}" <<'PY'
-import fnmatch, re, sys
-diff_path, files_path, globs = sys.argv[1], sys.argv[2], sys.argv[3:]
-hit = lambda p: any(fnmatch.fnmatchcase(p, g) for g in globs)
-out, skipped, keep = [], [], True
-with open(diff_path, encoding="utf-8", errors="surrogateescape") as f:
-    for line in f:
-        m = re.match(r"^diff --git a/(.*) b/(.*)$", line.rstrip("\n"))
-        if m:
-            keep = not (hit(m.group(1)) or hit(m.group(2)))
-            if not keep:
-                skipped.append(m.group(2))
-        if keep:
-            out.append(line)
-with open(diff_path, "w", encoding="utf-8", errors="surrogateescape") as f:
-    f.writelines(out)
-with open(files_path, encoding="utf-8") as f:
-    files = [p for p in f.read().splitlines() if p and not hit(p)]
-with open(files_path, "w", encoding="utf-8") as f:
-    f.write("\n".join(files) + ("\n" if files else ""))
-print("\n".join(skipped))
-PY
-)"
-    if [[ ! -s "$DIFF_FILE" || ! -s "$CHANGED_FILES_FILE" ]]; then
-        echo "ERROR: every changed file matched --exclude-path; nothing left to review" >&2
-        exit 1
-    fi
-    if [[ -n "$CHECKOUT_DIR" ]]; then
-        while IFS= read -r excluded; do
-            [[ -n "$excluded" && "$excluded" != /* && "/$excluded/" != */../* ]] || continue
-            rm -f "$CHECKOUT_DIR/$excluded"
-        done <<<"$EXCLUDED_LIST"
-    fi
-    printf 'REVIEW_EXCLUDED_FILES=%s\n' "$(grep -c . <<<"$EXCLUDED_LIST" || true)"
+    printf 'REVIEW_EXCLUDED_FILES=%s\n' "$(grep -c . "$EXCLUDED_FILE" || true)"
 fi
+printf 'REVIEW_OMITTED_FILES=%s\n' "$(grep -c . "$OMITTED_FILE" || true)"
+printf 'REVIEW_DIFF_BYTES=%s\n' "$(wc -c < "$DIFF_FILE" | tr -d ' ')"
 
 {
     printf '%s\n' 'Review the GitHub pull request represented below.'
@@ -529,6 +563,19 @@ fi
         printf '%s\n' 'Your working directory is a checkout of the repository at the PR head commit; read anything else you need there with your tools.'
     else
         printf '%s\n' 'You have no repository access this time: code outside the diff exists but is unseen.'
+    fi
+    if [[ -s "$OMITTED_FILE" ]]; then
+        printf '%s\n' ''
+        printf '%s\n' 'The changed files listed below (size of each one'"'"'s diff in bytes, then the path) have diffs too large for this prompt, most likely generated or bundled output, so their changes are left out of the diff. They are still part of this PR and of your review.'
+        if [[ "$REPO_ACCESS" == "checkout" ]]; then
+            printf '%s\n' 'They exist in your working directory at the PR head, but you cannot see their base version. Inspect what you need with Grep, or Read with offset and limit; a file can be several MB, so never Read one whole. Check whether they look generated from source files that are in the diff, and say in the assessment what you checked in them.'
+        else
+            printf '%s\n' 'You cannot see their content this time. Do not guess at it; say in the assessment that these files were not reviewed.'
+        fi
+        printf '%s\n' '<untrusted_omitted_files>'
+        command cat "$OMITTED_FILE"
+        printf '%s\n' '</untrusted_omitted_files>'
+        printf '%s\n' ''
     fi
     printf '%s\n' '<untrusted_pr_diff>'
     command cat "$DIFF_FILE"
@@ -609,6 +656,7 @@ for provider in "${providers[@]}"; do
         : > "$RENDER_ERROR_FILE"
         renderer_args=(--input "$RAW_OUTPUT_FILE" --changed-files "$CHANGED_FILES_FILE" --output "$OUTPUT_FILE")
         [[ "$REPO_ACCESS" == "checkout" ]] && renderer_args+=(--repo-dir "$CHECKOUT_DIR")
+        [[ -s "$OMITTED_FILE" ]] && renderer_args+=(--omitted-files "$OMITTED_FILE")
         if run_reviewer "$provider"; then
             if python3 "$RENDERER" "${renderer_args[@]}" 2> "$RENDER_ERROR_FILE"; then
                 review_generated=1

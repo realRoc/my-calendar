@@ -187,8 +187,64 @@ def _location(finding: dict[str, object]) -> str:
     return f"`{finding['file']}:{finding['line']}`"
 
 
+# Most names the comment lists before summarising the rest.
+OMITTED_SHOWN_MAX = 20
+
+
+def load_omitted_files(path: Path) -> list[tuple[int, str]]:
+    """Read diff_budget.py's "<bytes>\t<path>" list of files left out of the diff."""
+    out: list[tuple[int, str]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        size, sep, name = line.partition("\t")
+        if not sep or not size.isdigit() or not name:
+            raise ReviewValidationError(f"malformed omitted-file line: {line!r}")
+        out.append((int(size), name))
+    return out
+
+
+def _human_size(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def _safe_file_name(name: str) -> str:
+    """A path from the PR is untrusted: it must not break out of its code span,
+    add HTML (a fake marker comment) or carry caller-owned text."""
+    if (
+        any(ch in name for ch in "`<>|")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or _contains_forbidden_text(name)
+    ):
+        return "（文件名含特殊字符，不显示）"
+    return f"`{name}`"
+
+
+def _omitted_section(omitted: list[tuple[int, str]], repo_access: bool) -> str:
+    if repo_access:
+        how = "评审可以在仓库检出里按需搜索、分段读取它们，但看不到逐行改动"
+    else:
+        how = "这次没拉到仓库代码，评审没看到它们的内容"
+    lines = [
+        f"**没放进 diff 的文件**：下面 {len(omitted)} 个文件改动太大（多半是生成的构建产物），"
+        f"放不进给评审看的 diff；{how}："
+    ]
+    ranked = sorted(omitted, key=lambda item: item[0], reverse=True)
+    for size, name in ranked[:OMITTED_SHOWN_MAX]:
+        lines.append(f"- {_safe_file_name(name)}（diff {_human_size(size)}）")
+    if len(ranked) > OMITTED_SHOWN_MAX:
+        lines.append(f"- ……还有 {len(ranked) - OMITTED_SHOWN_MAX} 个")
+    return "\n".join(lines)
+
+
 def render(
-    assessment: dict[str, str], findings: list[dict[str, object]], *, repo_access: bool
+    assessment: dict[str, str],
+    findings: list[dict[str, object]],
+    *,
+    repo_access: bool,
+    omitted: list[tuple[int, str]] | None = None,
 ) -> str:
     """Render the comment body. The last line is the only 结论 line.
 
@@ -199,7 +255,10 @@ def render(
         scope = "**评审范围**：PR 改动，加上 head commit 上相关的调用方、存储、配置、仓库规则和文档"
     else:
         scope = "**评审范围**：⚠️ 这次没拉到仓库代码，只看了 diff，没发现问题也只是弱证据"
-    parts = [scope, "| 方面 | 查了什么、怎么看 |\n| --- | --- |\n" + "\n".join(
+    parts = [scope]
+    if omitted:
+        parts.append(_omitted_section(omitted, repo_access))
+    parts += ["| 方面 | 查了什么、怎么看 |\n| --- | --- |\n" + "\n".join(
         f"| {name} | {_cell(assessment[key])} |" for key, name in CATEGORIES.items()
     )]
     order = {severity: index for index, severity in enumerate(SEVERITIES)}
@@ -235,13 +294,20 @@ def main() -> int:
         type=Path,
         help="checkout of the reviewed commit; without it the review was diff-only",
     )
+    parser.add_argument(
+        "--omitted-files",
+        type=Path,
+        help="diff_budget.py's list of changed files left out of the prompt diff",
+    )
     args = parser.parse_args()
 
     try:
         changed_files = load_changed_files(args.changed_files)
         assessment, findings = load_review(args.input, changed_files, args.repo_dir)
+        omitted = load_omitted_files(args.omitted_files) if args.omitted_files else []
         args.output.write_text(
-            render(assessment, findings, repo_access=args.repo_dir is not None), encoding="utf-8"
+            render(assessment, findings, repo_access=args.repo_dir is not None, omitted=omitted),
+            encoding="utf-8",
         )
     except (OSError, ReviewValidationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
